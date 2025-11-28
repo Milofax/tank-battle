@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TANK BATTLE - Hackathon Arena</title>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="main-game-wrapper">
+  <h1>TANK BATTLE</h1>
+  <div class="score-board">
+    <!-- TEAM ALPHA (Left) -->
+    <div class="score tank1">
+      <div class="team-icon">
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <!-- Tank icon facing right -->
+          <rect x="2" y="14" width="16" height="6" rx="1"/>
+          <rect x="4" y="10" width="12" height="5" rx="1"/>
+          <rect x="14" y="12" width="8" height="2" rx="0.5"/>
+          <circle cx="5" cy="19" r="2"/>
+          <circle cx="9" cy="19" r="2"/>
+          <circle cx="13" cy="19" r="2"/>
+        </svg>
+      </div>
+      <div class="team-info">
+        <div class="team-name">TEAM ALPHA</div>
+        <div class="score-value" id="score1">0</div>
+        <div class="health-bar">
+          <div class="health-bar-fill" id="health1" style="width: 100%"></div>
+          <span class="hp-text" id="hp1">100 HP</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- VS DIVIDER -->
+    <div class="vs-divider">
+      <span class="vs-text">VS</span>
+    </div>
+
+    <!-- TEAM OMEGA (Right) -->
+    <div class="score tank2">
+      <div class="team-info">
+        <div class="team-name">TEAM OMEGA</div>
+        <div class="score-value" id="score2">0</div>
+        <div class="health-bar">
+          <div class="health-bar-fill" id="health2" style="width: 100%"></div>
+          <span class="hp-text" id="hp2">100 HP</span>
+        </div>
+      </div>
+      <div class="team-icon">
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <!-- Tank icon facing left (mirrored) -->
+          <rect x="6" y="14" width="16" height="6" rx="1"/>
+          <rect x="8" y="10" width="12" height="5" rx="1"/>
+          <rect x="2" y="12" width="8" height="2" rx="0.5"/>
+          <circle cx="11" cy="19" r="2"/>
+          <circle cx="15" cy="19" r="2"/>
+          <circle cx="19" cy="19" r="2"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="game-container">
+    <canvas id="game-canvas" width="850" height="850"></canvas>
+    <!-- Demo Mode Overlay -->
+    <div id="demo-overlay" class="demo-overlay">
+      <div class="demo-text">DEMO</div>
+      <div class="demo-subtitle">Klicken um zu spielen</div>
+    </div>
+  </div>
+
+  <div class="info-bar">
+    <div class="item">
+      <span>STATUS:</span>
+      <span id="game-status" class="status waiting">WAITING</span>
+    </div>
+    <div class="item">
+      <span>VIEW [1/2/3]:</span>
+      <span id="view-mode" style="color: #a855f7;">ALL</span>
+    </div>
+    <div class="item">
+      <span>TIME:</span>
+      <span id="time-remaining" class="time">03:00</span>
+      <input type="text" id="time-input" value="03:00" style="display: none; width: 65px; font-family: 'Orbitron', sans-serif; font-size: 14px; background: #1a1f2e; color: #4ecca3; border: 1px solid #4ecca3; border-radius: 4px; text-align: center; padding: 2px 4px;">
+    </div>
+    <div class="item">
+      <span>FIRST TO:</span>
+      <span id="score-limit" class="score-limit">5</span>
+      <input type="number" id="score-input" value="5" min="1" max="99" style="display: none; width: 50px; font-family: 'Orbitron', sans-serif; font-size: 14px; background: #1a1f2e; color: #a855f7; border: 1px solid #a855f7; border-radius: 4px; text-align: center; padding: 2px 4px;">
+    </div>
+    <div class="item" id="game-controls">
+      <span>CONTROL:</span>
+      <div style="display: flex; gap: 5px;">
+        <button id="stop-btn" style="display: none; background: linear-gradient(135deg, #e94560, #a83248); border: none; color: #fff; padding: 6px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px;">STOP</button>
+        <button id="start-btn" style="display: none; background: linear-gradient(135deg, #4ecca3, #2d8a6e); border: none; color: #fff; padding: 6px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px;">START</button>
+        <button id="new-game-btn" style="background: linear-gradient(135deg, #a855f7, #7e3aaf); border: none; color: #fff; padding: 6px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px;">NEW GAME</button>
+      </div>
+    </div>
+  </div>
+  <!-- Compact Legend Row -->
+  <div class="legend-bar">
+    <div class="legend-group">
+      <span class="legend-title">TERRAIN:</span>
+      <span class="legend-item"><span class="dot hill"></span>Hill</span>
+      <span class="legend-item"><span class="dot valley"></span>Valley</span>
+      <span class="legend-item"><span class="dot obstacle"></span>Building</span>
+    </div>
+    <div class="legend-group">
+      <span class="legend-title">POWER-UPS:</span>
+      <span class="legend-item"><span class="dot pu-health"></span>+HP</span>
+      <span class="legend-item"><span class="dot pu-shield"></span>Shield</span>
+      <span class="legend-item"><span class="dot pu-speed"></span>Speed</span>
+      <span class="legend-item"><span class="dot pu-rapid"></span>Rapid</span>
+      <span class="legend-item"><span class="dot pu-emp"></span>EMP</span>
+    </div>
+  </div>
+
+  <div class="events-log" id="events-log"></div>
+  </div><!-- end main-game-wrapper -->
+
+  <div class="winner-overlay" id="winner-overlay" style="cursor: pointer;">
+    <canvas id="confetti-canvas" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;"></canvas>
+    <div class="winner-text" id="winner-text">VICTORY</div>
+    <div class="final-score" id="final-score">5 - 3</div>
+    <div style="margin-top: 30px; font-size: 18px; color: #888; animation: blink 1s infinite;">Click anywhere to dismiss</div>
+  </div>
+
+  <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
