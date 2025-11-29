@@ -36,6 +36,47 @@
       muzzleFlash: '#ffff00',
     };
 
+    // Generate color variants from hex color (for dynamic tank colors)
+    function getTankColorsFromHex(hexColor) {
+      // Parse hex color
+      const r = parseInt(hexColor.slice(1, 3), 16);
+      const g = parseInt(hexColor.slice(3, 5), 16);
+      const b = parseInt(hexColor.slice(5, 7), 16);
+
+      // Dark variant (60% brightness)
+      const dark = `rgb(${Math.floor(r * 0.6)}, ${Math.floor(g * 0.6)}, ${Math.floor(b * 0.6)})`;
+
+      // Light variant (130% brightness, capped at 255)
+      const light = `rgb(${Math.min(255, Math.floor(r * 1.3))}, ${Math.min(255, Math.floor(g * 1.3))}, ${Math.min(255, Math.floor(b * 1.3))})`;
+
+      // Vision cone colors
+      const vision = `rgba(${r}, ${g}, ${b}, 0.12)`;
+      const visionBorder = `rgba(${r}, ${g}, ${b}, 0.4)`;
+
+      return { body: hexColor, dark, light, vision, visionBorder };
+    }
+
+    // Cache for tank color lookups
+    const tankColorCache = new Map();
+
+    function getTankColors(tank) {
+      // Use tank.color from server if available
+      if (tank.color) {
+        if (!tankColorCache.has(tank.color)) {
+          tankColorCache.set(tank.color, getTankColorsFromHex(tank.color));
+        }
+        return tankColorCache.get(tank.color);
+      }
+
+      // Fallback to hardcoded colors for legacy/demo mode
+      if (tank.id === 'tank1') {
+        return { body: COLORS.tank1Body, dark: COLORS.tank1Dark, light: COLORS.tank1Light,
+                 vision: COLORS.tank1Vision, visionBorder: COLORS.tank1VisionBorder };
+      }
+      return { body: COLORS.tank2Body, dark: COLORS.tank2Dark, light: COLORS.tank2Light,
+               vision: COLORS.tank2Vision, visionBorder: COLORS.tank2VisionBorder };
+    }
+
     // === STATE ===
     let gameState = null;
     let prevGameState = null;
@@ -49,62 +90,301 @@
     const canvas = document.getElementById('game-canvas');
     const ctx = canvas.getContext('2d');
 
-    // Keyboard handler for view mode switching
+    // Keyboard handler for view mode switching (1 = all, 2-7 = tank 1-6)
     document.addEventListener('keydown', (e) => {
       const viewModeEl = document.getElementById('view-mode');
-      if (e.key === '1') {
-        viewMode = 0;
-        viewModeEl.textContent = 'ALL';
-        viewModeEl.style.color = '#a855f7';
-      } else if (e.key === '2') {
-        viewMode = 1;
-        viewModeEl.textContent = 'ALPHA';
-        viewModeEl.style.color = '#4ecca3';
-      } else if (e.key === '3') {
-        viewMode = 2;
-        viewModeEl.textContent = 'OMEGA';
-        viewModeEl.style.color = '#e94560';
+      const keyNum = parseInt(e.key);
+      if (keyNum >= 1 && keyNum <= 7) {
+        if (keyNum === 1) {
+          viewMode = 0;
+          viewModeEl.textContent = 'ALL';
+          viewModeEl.style.color = '#a855f7';
+        } else {
+          const tankIndex = keyNum - 2; // key 2 = tank 0, key 3 = tank 1, etc.
+          const tank = gameState?.tanks?.[tankIndex];
+          if (tank) {
+            viewMode = tankIndex + 1;
+            const colors = getTankColors(tank);
+            viewModeEl.textContent = tank.name || `TANK ${tankIndex + 1}`;
+            viewModeEl.style.color = colors.body;
+          }
+        }
       }
     });
 
-    // NEW GAME button handler
+    // === LOBBY SYSTEM ===
+    let lobbyState = { bots: [], slots: [], colors: [] };
+
+    function showLobbyModal() {
+      document.getElementById('lobby-modal').classList.add('show');
+      fetchLobbyState();
+    }
+    // Expose for testing
+    window.showLobbyModal = showLobbyModal;
+
+    function hideLobbyModal() {
+      document.getElementById('lobby-modal').classList.remove('show');
+    }
+
+    async function fetchLobbyState() {
+      try {
+        const response = await fetch('http://localhost:3001/lobby');
+        lobbyState = await response.json();
+        renderLobby();
+      } catch (err) {
+        console.error('Failed to fetch lobby state:', err);
+      }
+    }
+
+    function renderLobby() {
+      const slotsContainer = document.getElementById('lobby-slots');
+      const botsListContainer = document.getElementById('lobby-bots-list');
+      const botsCountEl = document.getElementById('bots-count');
+      const addSlotBtn = document.getElementById('add-slot-btn');
+      const startBattleBtn = document.getElementById('start-battle-btn');
+
+      // Render slots
+      const canRemoveSlots = lobbyState.slots.length > 2;
+      slotsContainer.innerHTML = lobbyState.slots.map((slot, index) => {
+        const assignedBot = lobbyState.bots.find(b => b.id === slot.botId);
+        const slotColor = lobbyState.colors.find(c => c.id === slot.color);
+
+        return `
+          <div class="lobby-slot ${assignedBot ? 'assigned' : ''}" style="--slot-color: ${slotColor?.hex || '#a855f7'}">
+            <div class="slot-number">SLOT ${index + 1}</div>
+            <select class="slot-bot-select" data-slot="${index}" aria-label="Select bot for slot ${index + 1}">
+              <option value="">-- Select Bot --</option>
+              ${lobbyState.bots.map(bot => `
+                <option value="${bot.id}" ${slot.botId === bot.id ? 'selected' : ''} ${bot.status === 'offline' ? 'disabled' : ''}>
+                  ${bot.name} ${bot.status === 'offline' ? '(offline)' : ''}
+                </option>
+              `).join('')}
+            </select>
+            <div class="slot-color-select">
+              ${lobbyState.colors.map(color => {
+                const isUsed = lobbyState.slots.some((s, i) => i !== index && s.color === color.id);
+                const isSelected = slot.color === color.id;
+                return `
+                  <div class="color-option ${isSelected ? 'selected' : ''} ${isUsed ? 'used' : ''}"
+                       style="background-color: ${color.hex}"
+                       data-slot="${index}"
+                       data-color="${color.id}"
+                       title="${color.name}${isUsed ? ' (in use)' : ''}">
+                  </div>
+                `;
+              }).join('')}
+            </div>
+            <button class="slot-remove-btn ${canRemoveSlots ? '' : 'hidden'}" data-slot="${index}" title="Remove slot">✕</button>
+          </div>
+        `;
+      }).join('');
+
+      // Add event listeners for bot selects
+      slotsContainer.querySelectorAll('.slot-bot-select').forEach(select => {
+        select.addEventListener('change', async (e) => {
+          const slotIndex = parseInt(e.target.dataset.slot);
+          const botId = e.target.value || null;
+          await assignBotToSlot(slotIndex, botId);
+        });
+      });
+
+      // Add event listeners for color options
+      slotsContainer.querySelectorAll('.color-option:not(.used)').forEach(option => {
+        option.addEventListener('click', async (e) => {
+          const slotIndex = parseInt(e.target.dataset.slot);
+          const colorId = e.target.dataset.color;
+          await changeSlotColor(slotIndex, colorId);
+        });
+      });
+
+      // Add event listeners for slot remove buttons
+      slotsContainer.querySelectorAll('.slot-remove-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          const slotIndex = parseInt(e.target.dataset.slot);
+          await removeSlot(slotIndex);
+        });
+      });
+
+      // Render bots list (only unassigned bots)
+      const unassignedBots = lobbyState.bots.filter(b => b.assignedSlot === null);
+      const onlineBots = unassignedBots.filter(b => b.status === 'online').length;
+      botsCountEl.textContent = `${onlineBots} online`;
+
+      if (unassignedBots.length === 0) {
+        const msg = lobbyState.bots.length === 0
+          ? 'No bots available. Start your bots!'
+          : 'All bots assigned to slots.';
+        botsListContainer.innerHTML = `<div class="no-bots">${msg}</div>`;
+      } else {
+        botsListContainer.innerHTML = unassignedBots.map(bot => `
+          <div class="bot-chip ${bot.status}">
+            <div class="bot-chip-status"></div>
+            <span>${bot.name}</span>
+          </div>
+        `).join('');
+      }
+
+      // Update button states
+      addSlotBtn.disabled = lobbyState.slots.length >= 6;
+
+      // Enable start button if at least 2 slots have online bots
+      const readySlots = lobbyState.slots.filter(slot => {
+        if (!slot.botId) return false;
+        const bot = lobbyState.bots.find(b => b.id === slot.botId);
+        return bot && bot.status === 'online';
+      });
+      startBattleBtn.disabled = readySlots.length < 2;
+
+      // Sync config dropdowns with server state
+      if (lobbyState.config) {
+        const timeSelect = document.getElementById('lobby-time');
+        const scoreSelect = document.getElementById('lobby-score');
+        const gridSelect = document.getElementById('lobby-grid');
+        if (timeSelect && timeSelect.value !== String(lobbyState.config.timeLimit)) {
+          timeSelect.value = lobbyState.config.timeLimit;
+        }
+        if (scoreSelect && scoreSelect.value !== String(lobbyState.config.scoreLimit)) {
+          scoreSelect.value = lobbyState.config.scoreLimit;
+        }
+        if (gridSelect && gridSelect.value !== lobbyState.config.gridSize) {
+          gridSelect.value = lobbyState.config.gridSize;
+        }
+      }
+    }
+
+    async function assignBotToSlot(slotIndex, botId) {
+      try {
+        await fetch('http://localhost:3001/lobby/assign', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slotIndex, botId })
+        });
+        await fetchLobbyState();
+      } catch (err) {
+        console.error('Failed to assign bot:', err);
+      }
+    }
+
+    async function changeSlotColor(slotIndex, colorId) {
+      try {
+        await fetch('http://localhost:3001/lobby/color', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slotIndex, colorId })
+        });
+        await fetchLobbyState();
+      } catch (err) {
+        console.error('Failed to change color:', err);
+      }
+    }
+
+    async function removeSlot(slotIndex) {
+      try {
+        await fetch('http://localhost:3001/lobby/slot/remove', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slotIndex })
+        });
+        await fetchLobbyState();
+      } catch (err) {
+        console.error('Failed to remove slot:', err);
+      }
+    }
+
+    // Add slot button
+    document.getElementById('add-slot-btn').addEventListener('click', async () => {
+      try {
+        await fetch('http://localhost:3001/lobby/slot/add', { method: 'POST' });
+        await fetchLobbyState();
+      } catch (err) {
+        console.error('Failed to add slot:', err);
+      }
+    });
+
+    // Config: Time limit change
+    document.getElementById('lobby-time').addEventListener('change', async (e) => {
+      try {
+        await fetch('http://localhost:3001/lobby/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ timeLimit: parseInt(e.target.value) })
+        });
+      } catch (err) {
+        console.error('Failed to set time limit:', err);
+      }
+    });
+
+    // Config: Score limit change
+    document.getElementById('lobby-score').addEventListener('change', async (e) => {
+      try {
+        await fetch('http://localhost:3001/lobby/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scoreLimit: parseInt(e.target.value) })
+        });
+      } catch (err) {
+        console.error('Failed to set score limit:', err);
+      }
+    });
+
+    // Config: Grid size change
+    document.getElementById('lobby-grid').addEventListener('change', async (e) => {
+      try {
+        await fetch('http://localhost:3001/lobby/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gridSize: e.target.value })
+        });
+      } catch (err) {
+        console.error('Failed to set grid size:', err);
+      }
+    });
+
+    // Cancel button
+    document.getElementById('cancel-lobby-btn').addEventListener('click', hideLobbyModal);
+
+    // Start battle button
+    document.getElementById('start-battle-btn').addEventListener('click', async () => {
+      try {
+        const response = await fetch('http://localhost:3001/lobby/start', { method: 'POST' });
+        const data = await response.json();
+        if (data.success) {
+          hideLobbyModal();
+        } else {
+          alert(data.error || 'Failed to start battle');
+        }
+      } catch (err) {
+        alert('Failed to start battle: ' + err.message);
+      }
+    });
+
+    // Close modal on overlay click
+    document.getElementById('lobby-modal').addEventListener('click', (e) => {
+      if (e.target.id === 'lobby-modal') {
+        hideLobbyModal();
+      }
+    });
+
+    // NEW GAME button handler - now opens lobby
     document.getElementById('new-game-btn').addEventListener('click', async () => {
       try {
         // Stop demo mode if active
         if (gameState?.demoMode) {
           await fetch('http://localhost:3001/game/demo/stop', { method: 'POST' });
         }
-
-        const response = await fetch('http://localhost:3001/game/new', { method: 'POST' });
-        const data = await response.json();
-
-        // Show new API keys in a styled alert
-        const msg = `🎮 NEW GAME CREATED!\n\n` +
-                    `ALPHA API Key:\n${data.tank1.apiKey}\n\n` +
-                    `OMEGA API Key:\n${data.tank2.apiKey}\n\n` +
-                    `Restart your bots with the new keys!`;
-        alert(msg);
+        showLobbyModal();
       } catch (err) {
-        alert('Failed to create new game: ' + err.message);
+        alert('Failed to open lobby: ' + err.message);
       }
     });
 
-    // Demo overlay click handler - exit demo and create new game
+    // Demo overlay click handler - exit demo and open lobby
     document.getElementById('demo-overlay').addEventListener('click', async () => {
       try {
         // Stop demo mode
         await fetch('http://localhost:3001/game/demo/stop', { method: 'POST' });
-
-        // Create new game
-        const response = await fetch('http://localhost:3001/game/new', { method: 'POST' });
-        const data = await response.json();
-
-        // Show new API keys
-        const msg = `🎮 NEW GAME CREATED!\n\n` +
-                    `ALPHA API Key:\n${data.tank1.apiKey}\n\n` +
-                    `OMEGA API Key:\n${data.tank2.apiKey}\n\n` +
-                    `Restart your bots with the new keys!`;
-        alert(msg);
+        // Open lobby
+        showLobbyModal();
       } catch (err) {
         alert('Failed to exit demo: ' + err.message);
       }
@@ -119,26 +399,10 @@
       }
     });
 
-    // START button handler - resumes if stopped, starts if waiting
+    // START button handler - resumes if stopped
     document.getElementById('start-btn').addEventListener('click', async () => {
       try {
-        // Parse time from input
-        const timeInputEl = document.getElementById('time-input');
-        const [mins, secs] = timeInputEl.value.split(':').map(Number);
-        const totalSeconds = (mins || 0) * 60 + (secs || 0);
-
-        // Parse score limit from input
-        const scoreInputEl = document.getElementById('score-input');
-        const scoreLimit = parseInt(scoreInputEl.value) || 5;
-
-        // Set time and score limit
-        await fetch('http://localhost:3001/game/setConfig', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ time: totalSeconds, scoreLimit: scoreLimit })
-        });
-
-        // Then start or resume based on current status
+        // Resume the game (config is now set via lobby)
         const currentStatus = gameState?.status || 'waiting';
         if (currentStatus === 'stopped') {
           await fetch('http://localhost:3001/game/resume', { method: 'POST' });
@@ -150,90 +414,63 @@
       }
     });
 
-    // Update button visibility and edit mode based on game status
+    // Update button visibility based on game status
     function updateGameControls(status) {
       const stopBtn = document.getElementById('stop-btn');
       const startBtn = document.getElementById('start-btn');
       const newGameBtn = document.getElementById('new-game-btn');
-      const timeDisplay = document.getElementById('time-remaining');
-      const timeInput = document.getElementById('time-input');
-      const scoreDisplay = document.getElementById('score-limit');
-      const scoreInput = document.getElementById('score-input');
-
-      // Determine if editable (not running)
-      const editable = status !== 'running';
 
       if (status === 'running') {
-        // Game running - only STOP button, read-only mode
-        // Exception: In demo mode, show NEW GAME button and allow editing
+        // Game running - only STOP button (or NEW GAME in demo mode)
         stopBtn.style.display = gameState.demoMode ? 'none' : 'inline-block';
         startBtn.style.display = 'none';
         newGameBtn.style.display = gameState.demoMode ? 'inline-block' : 'none';
-        // Time: read-only normally, but editable in demo mode
-        if (gameState.demoMode) {
-          timeDisplay.style.display = 'none';
-          timeInput.style.display = 'inline';
-          timeInput.value = timeDisplay.textContent;
-          scoreDisplay.style.display = 'none';
-          scoreInput.style.display = 'inline';
-        } else {
-          timeDisplay.style.display = 'inline';
-          timeInput.style.display = 'none';
-          scoreDisplay.style.display = 'inline';
-          scoreInput.style.display = 'none';
-        }
       } else if (status === 'stopped') {
-        // Game paused - RESUME and NEW GAME, editable
+        // Game paused - RESUME and NEW GAME
         stopBtn.style.display = 'none';
         startBtn.style.display = 'inline-block';
         startBtn.textContent = 'RESUME';
         newGameBtn.style.display = 'inline-block';
-        // Time: editable
-        timeDisplay.style.display = 'none';
-        timeInput.style.display = 'inline';
-        timeInput.value = timeDisplay.textContent;
-        // Score: editable
-        scoreDisplay.style.display = 'none';
-        scoreInput.style.display = 'inline';
       } else if (status === 'finished') {
-        // Game finished - only NEW GAME button, read-only
+        // Game finished - only NEW GAME button
         stopBtn.style.display = 'none';
         startBtn.style.display = 'none';
         newGameBtn.style.display = 'inline-block';
-        // Time: read-only
-        timeDisplay.style.display = 'inline';
-        timeInput.style.display = 'none';
-        // Score: read-only
-        scoreDisplay.style.display = 'inline';
-        scoreInput.style.display = 'none';
       } else {
-        // waiting - START button, editable
+        // waiting - only NEW GAME button (games start from lobby now)
         stopBtn.style.display = 'none';
-        startBtn.style.display = 'inline-block';
-        startBtn.textContent = 'START';
-        newGameBtn.style.display = 'none';
-        // Time: editable
-        timeDisplay.style.display = 'none';
-        timeInput.style.display = 'inline';
-        timeInput.value = timeDisplay.textContent;
-        // Score: editable
-        scoreDisplay.style.display = 'none';
-        scoreInput.style.display = 'inline';
+        startBtn.style.display = 'none';
+        newGameBtn.style.display = 'inline-block';
       }
     }
 
     // Winner overlay click to dismiss - track dismissal state
     let overlayDismissed = false;
     let hasSeenRunningGame = false; // Track if client has seen a running game this session
-    document.getElementById('winner-overlay').addEventListener('click', () => {
+    document.getElementById('winner-overlay').addEventListener('click', async () => {
       document.getElementById('winner-overlay').classList.remove('show');
       overlayDismissed = true;
+      // Start demo mode after dismissing winner overlay
+      try {
+        await fetch('http://localhost:3001/game/demo/start', { method: 'POST' });
+      } catch (err) {
+        console.error('Failed to start demo:', err);
+      }
     });
 
     // === SOCKET CONNECTION ===
     const socket = io('http://localhost:3001');
 
     socket.on('connect', () => console.log('Connected to server'));
+
+    // Listen for lobby state updates via WebSocket
+    socket.on('lobbyState', (state) => {
+      lobbyState = state;
+      if (document.getElementById('lobby-modal').classList.contains('show')) {
+        renderLobby();
+      }
+    });
+
     socket.on('gameState', (state) => {
       prevGameState = gameState;
       gameState = state;
@@ -405,14 +642,14 @@
 
     // === CONFETTI SYSTEM ===
     function createConfetti(winner) {
-      // Colors based on winner
+      // Colors based on winner - use dynamic tank colors
       let colors;
-      if (winner === 'tank1') {
-        colors = ['#4ecca3', '#7fffd4', '#2d8a6e', '#ffd93d', '#ffffff'];
-      } else if (winner === 'tank2') {
-        colors = ['#e94560', '#ff6b8a', '#a33045', '#ffd93d', '#ffffff'];
+      const winnerTank = gameState?.tanks?.find(t => t.id === winner);
+      if (winnerTank) {
+        const tankColors = getTankColors(winnerTank);
+        colors = [tankColors.body, tankColors.light, tankColors.dark, '#ffd93d', '#ffffff'];
       } else {
-        // Draw - mix of both + gold
+        // Draw or unknown - mix of colors + gold
         colors = ['#4ecca3', '#e94560', '#ffd93d', '#a855f7', '#ffffff'];
       }
 
@@ -564,48 +801,8 @@
     function updateUI() {
       if (!gameState) return;
 
-      // Update scores with pulse animation on change
-      const score1El = document.getElementById('score1');
-      const score2El = document.getElementById('score2');
-      const newScore1 = gameState.score.tank1 || 0;
-      const newScore2 = gameState.score.tank2 || 0;
-
-      if (score1El.textContent != newScore1) {
-        score1El.textContent = newScore1;
-        score1El.classList.add('pulse');
-        setTimeout(() => score1El.classList.remove('pulse'), 400);
-      }
-      if (score2El.textContent != newScore2) {
-        score2El.textContent = newScore2;
-        score2El.classList.add('pulse');
-        setTimeout(() => score2El.classList.remove('pulse'), 400);
-      }
-
-      // Update health bars
-      const tank1 = gameState.tanks.find(t => t.id === 'tank1');
-      const tank2 = gameState.tanks.find(t => t.id === 'tank2');
-
-      if (tank1) {
-        const hp1Percent = Math.max(0, (tank1.hp / 100) * 100);
-        const health1El = document.getElementById('health1');
-        const hp1Text = document.getElementById('hp1');
-        health1El.style.width = hp1Percent + '%';
-        hp1Text.textContent = Math.round(tank1.hp) + ' HP';
-        // Color based on health
-        if (hp1Percent > 60) health1El.style.background = 'linear-gradient(90deg, #4ecca3, #7fffd4)';
-        else if (hp1Percent > 30) health1El.style.background = 'linear-gradient(90deg, #fbbf24, #fcd34d)';
-        else health1El.style.background = 'linear-gradient(90deg, #e94560, #ff6b8a)';
-      }
-      if (tank2) {
-        const hp2Percent = Math.max(0, (tank2.hp / 100) * 100);
-        const health2El = document.getElementById('health2');
-        const hp2Text = document.getElementById('hp2');
-        health2El.style.width = hp2Percent + '%';
-        hp2Text.textContent = Math.round(tank2.hp) + ' HP';
-        if (hp2Percent > 60) health2El.style.background = 'linear-gradient(90deg, #ff6b8a, #e94560)';
-        else if (hp2Percent > 30) health2El.style.background = 'linear-gradient(90deg, #fbbf24, #fcd34d)';
-        else health2El.style.background = 'linear-gradient(90deg, #e94560, #ff6b8a)';
-      }
+      // Update dynamic scoreboard (handles all players)
+      renderScoreboard();
 
       const statusEl = document.getElementById('game-status');
       // Show "DEMO" instead of "RUNNING" when in demo mode
@@ -626,14 +823,8 @@
       document.getElementById('time-remaining').textContent = timeStr;
 
       // Update score limit display from server state
-      const scoreLimitEl = document.getElementById('score-limit');
-      const scoreInputEl = document.getElementById('score-input');
       if (gameState.scoreLimit !== undefined) {
-        scoreLimitEl.textContent = gameState.scoreLimit;
-        // Only update input if not currently editing
-        if (document.activeElement !== scoreInputEl) {
-          scoreInputEl.value = gameState.scoreLimit;
-        }
+        document.getElementById('score-limit').textContent = gameState.scoreLimit;
       }
 
       // Events log (filter out internal events like spawn)
@@ -676,18 +867,35 @@
 
           overlay.classList.add('show');
 
-          if (gameState.winner === 'tank1') {
-            winnerText.textContent = 'ALPHA WINS!';
-            winnerText.className = 'winner-text tank1';
-          } else if (gameState.winner === 'tank2') {
-            winnerText.textContent = 'OMEGA WINS!';
-            winnerText.className = 'winner-text tank2';
+          // Get winner's display info
+          if (gameState.winner) {
+            const winnerIndex = parseInt(gameState.winner.replace('tank', '')) - 1;
+            const winnerInfo = getTankDisplayInfo(gameState.winner, winnerIndex);
+            winnerText.textContent = `${winnerInfo.name} WINS!`;
+            winnerText.className = 'winner-text';
+            winnerText.style.color = winnerInfo.color;
+            winnerText.style.textShadow = `0 0 30px ${winnerInfo.color}`;
           } else {
             winnerText.textContent = 'DRAW!';
             winnerText.className = 'winner-text tie';
+            winnerText.style.color = '';
+            winnerText.style.textShadow = '';
           }
 
-          finalScore.textContent = `${gameState.score.tank1 || 0} - ${gameState.score.tank2 || 0}`;
+          // Show all scores for multiplayer
+          const tankIds = Object.keys(gameState.score).sort();
+          if (tankIds.length === 2) {
+            finalScore.textContent = `${gameState.score[tankIds[0]] || 0} - ${gameState.score[tankIds[1]] || 0}`;
+          } else {
+            // For 3+ players, show scores as list
+            finalScore.textContent = tankIds.map((id, i) => {
+              const info = getTankDisplayInfo(id, i);
+              return `${info.name}: ${gameState.score[id] || 0}`;
+            }).join(' | ');
+          }
+
+          // Render match stats if available
+          renderMatchStats(gameState.matchStats);
 
           // Trigger confetti celebration (only once per game end)
           if (!confettiTriggered) {
@@ -702,6 +910,296 @@
         overlayDismissed = false;
         confettiTriggered = false;  // Reset for next game
         confetti = [];  // Clear any remaining confetti
+      }
+    }
+
+    // === DYNAMIC SCOREBOARD ===
+    // Default display names and colors (used when lobby data not available)
+    const DEFAULT_TANK_NAMES = ['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA', 'ECHO', 'FOXTROT'];
+    const DEFAULT_TANK_COLORS = ['#4ecca3', '#e94560', '#ffd93d', '#a855f7', '#00bfff', '#ff6b35'];
+
+    function getTankDisplayInfo(tankId, index) {
+      // Try to get info from lobby state first
+      const slotIndex = parseInt(tankId.replace('tank', '')) - 1;
+      const slot = lobbyState.slots?.[slotIndex];
+      const botId = slot?.botId;
+      const bot = botId ? lobbyState.bots?.find(b => b.id === botId) : null;
+      const colorData = slot?.color ? lobbyState.colors?.find(c => c.id === slot.color) : null;
+
+      return {
+        name: bot?.name || DEFAULT_TANK_NAMES[index] || `TANK ${index + 1}`,
+        color: colorData?.hex || DEFAULT_TANK_COLORS[index] || '#a855f7'
+      };
+    }
+
+    let lastScoreboardTankCount = 0;
+
+    function renderScoreboard() {
+      if (!gameState) return;
+
+      const container = document.getElementById('score-board');
+      if (!container) return;
+
+      const tanks = gameState.tanks || [];
+      const tankCount = tanks.length;
+
+      // Only rebuild DOM if tank count changed
+      if (tankCount !== lastScoreboardTankCount) {
+        lastScoreboardTankCount = tankCount;
+
+        // Determine layout class
+        container.className = tankCount === 2 ? 'score-board two-player' : 'score-board multiplayer';
+
+        // Build player cards
+        let html = '';
+        tanks.forEach((tank, index) => {
+          const info = getTankDisplayInfo(tank.id, index);
+
+          html += `
+            <div class="player-card" id="player-card-${tank.id}" style="--player-color: ${info.color}">
+              <div class="player-header">
+                <svg class="tank-icon" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="12" width="12" height="5" rx="1"/>
+                  <rect x="6" y="9" width="8" height="4" rx="1"/>
+                  <rect x="12" y="10" width="6" height="2" rx="0.5"/>
+                  <circle cx="6" cy="16" r="1.5"/>
+                  <circle cx="10" cy="16" r="1.5"/>
+                  <circle cx="14" cy="16" r="1.5"/>
+                </svg>
+                <div class="player-name">${info.name}</div>
+              </div>
+              <div class="player-score" id="score-${tank.id}">0</div>
+              <div class="health-bar">
+                <div class="health-bar-fill" id="health-${tank.id}" style="width: 100%"></div>
+                <span class="hp-text" id="hp-${tank.id}">100 HP</span>
+              </div>
+            </div>
+          `;
+
+          // Add VS divider between first two cards in 2-player mode
+          if (tankCount === 2 && index === 0) {
+            html += `
+              <div class="vs-divider">
+                <span class="vs-text">VS</span>
+              </div>
+            `;
+          }
+        });
+
+        container.innerHTML = html;
+      }
+
+      // Find leading player(s)
+      const scores = Object.entries(gameState.score || {});
+      const maxScore = Math.max(...scores.map(([_, s]) => s), 0);
+      const leadingTanks = maxScore > 0 ? scores.filter(([_, s]) => s === maxScore).map(([id]) => id) : [];
+
+      // Update values (always runs)
+      tanks.forEach((tank, index) => {
+        const scoreEl = document.getElementById(`score-${tank.id}`);
+        const healthEl = document.getElementById(`health-${tank.id}`);
+        const hpTextEl = document.getElementById(`hp-${tank.id}`);
+        const cardEl = document.getElementById(`player-card-${tank.id}`);
+
+        if (scoreEl) {
+          const newScore = gameState.score[tank.id] || 0;
+          if (scoreEl.textContent != newScore) {
+            scoreEl.textContent = newScore;
+            scoreEl.classList.add('pulse');
+            setTimeout(() => scoreEl.classList.remove('pulse'), 400);
+          }
+        }
+
+        if (healthEl && hpTextEl) {
+          const hp = Math.max(0, tank.hp || 0);
+          const hpPercent = (hp / 100) * 100;
+          healthEl.style.width = hpPercent + '%';
+          hpTextEl.textContent = Math.round(hp) + ' HP';
+
+          // Color health bar based on health level
+          const info = getTankDisplayInfo(tank.id, index);
+          if (hpPercent > 60) {
+            healthEl.style.background = `linear-gradient(90deg, ${info.color}, color-mix(in srgb, ${info.color} 60%, white))`;
+          } else if (hpPercent > 30) {
+            healthEl.style.background = 'linear-gradient(90deg, #fbbf24, #fcd34d)';
+          } else {
+            healthEl.style.background = 'linear-gradient(90deg, #e94560, #ff6b8a)';
+          }
+        }
+
+        // Mark dead players and leading player
+        if (cardEl) {
+          const wasDead = cardEl.classList.contains('dead');
+          const isDead = !tank.alive;
+
+          cardEl.classList.toggle('dead', isDead);
+          cardEl.classList.toggle('leading', leadingTanks.includes(tank.id) && leadingTanks.length === 1);
+
+          // Respawn animation
+          if (wasDead && !isDead) {
+            cardEl.classList.add('respawning');
+            setTimeout(() => cardEl.classList.remove('respawning'), 800);
+          }
+        }
+      });
+    }
+
+    function renderMatchStats(matchStats) {
+      const container = document.getElementById('match-stats');
+      if (!container) return;
+
+      if (!matchStats || Object.keys(matchStats).length === 0) {
+        container.innerHTML = '';
+        return;
+      }
+
+      // Get all tank IDs from matchStats
+      const tankIds = Object.keys(matchStats).sort();
+
+      // Tank display names and colors (from lobby or defaults)
+      const tankNames = DEFAULT_TANK_NAMES;
+      const tankColors = DEFAULT_TANK_COLORS;
+
+      // Format survival time
+      const formatTime = (seconds) => {
+        const mins = Math.floor(seconds / 60);
+        const secs = Math.floor(seconds % 60);
+        return `${mins}:${secs.toString().padStart(2, '0')}`;
+      };
+
+      // Calculate stats for each tank
+      const tankData = tankIds.map((tankId, index) => {
+        const stats = matchStats[tankId];
+        const acc = stats.shotsFired > 0 ? Math.round((stats.shotsHit / stats.shotsFired) * 100) : 0;
+        return {
+          id: tankId,
+          name: tankNames[index] || `TANK ${index + 1}`,
+          color: tankColors[index] || '#ffffff',
+          stats,
+          accuracy: acc,
+        };
+      });
+
+      // Find best values for highlighting
+      const maxKills = Math.max(...tankData.map(t => t.stats.kills));
+      const maxDamage = Math.max(...tankData.map(t => t.stats.damageDealt));
+      const maxAccuracy = Math.max(...tankData.map(t => t.accuracy));
+      const minDeaths = Math.min(...tankData.map(t => t.stats.deaths));
+
+      // Render as table for multiple players
+      if (tankIds.length > 2) {
+        container.innerHTML = `
+          <table class="stats-table">
+            <thead>
+              <tr>
+                <th>TANK</th>
+                <th>KILLS</th>
+                <th>DEATHS</th>
+                <th>DMG</th>
+                <th>ACC</th>
+                <th>SHOTS</th>
+                <th>PWR</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${tankData.map(t => `
+                <tr>
+                  <td style="color: ${t.color}; font-weight: bold;">${t.name}</td>
+                  <td class="${t.stats.kills === maxKills && maxKills > 0 ? 'highlight' : ''}">${t.stats.kills}</td>
+                  <td class="${t.stats.deaths === minDeaths ? 'highlight' : ''}">${t.stats.deaths}</td>
+                  <td class="${t.stats.damageDealt === maxDamage && maxDamage > 0 ? 'highlight' : ''}">${t.stats.damageDealt}</td>
+                  <td class="${t.accuracy === maxAccuracy && maxAccuracy > 0 ? 'highlight' : ''}">${t.accuracy}%</td>
+                  <td>${t.stats.shotsFired}</td>
+                  <td>${t.stats.powerUpsCollected}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      } else {
+        // Original 2-column layout for 2 players
+        const t1 = tankData[0];
+        const t2 = tankData[1];
+
+        const highlight = (val1, val2, higherIsBetter = true) => {
+          if (val1 === val2) return ['', ''];
+          if (higherIsBetter) {
+            return val1 > val2 ? ['highlight', ''] : ['', 'highlight'];
+          } else {
+            return val1 < val2 ? ['highlight', ''] : ['', 'highlight'];
+          }
+        };
+
+        const accHighlight = highlight(t1.accuracy, t2.accuracy);
+        const dmgHighlight = highlight(t1.stats.damageDealt, t2.stats.damageDealt);
+        const killsHighlight = highlight(t1.stats.kills, t2.stats.kills);
+        const deathsHighlight = highlight(t1.stats.deaths, t2.stats.deaths, false);
+        const puHighlight = highlight(t1.stats.powerUpsCollected, t2.stats.powerUpsCollected);
+
+        container.innerHTML = `
+          <div class="stats-column tank1">
+            <div class="stats-header" style="color: ${t1.color}">${t1.name}</div>
+            <div class="stat-row">
+              <span class="stat-value">${t1.stats.shotsFired}</span>
+              <span class="stat-label">Shots</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value ${accHighlight[0]}">${t1.accuracy}%</span>
+              <span class="stat-label">Accuracy</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value ${dmgHighlight[0]}">${t1.stats.damageDealt}</span>
+              <span class="stat-label">Damage</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value ${killsHighlight[0]}">${t1.stats.kills}</span>
+              <span class="stat-label">Kills</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value ${deathsHighlight[0]}">${t1.stats.deaths}</span>
+              <span class="stat-label">Deaths</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value ${puHighlight[0]}">${t1.stats.powerUpsCollected}</span>
+              <span class="stat-label">Power-Ups</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-value">${formatTime(t1.stats.survivalTime)}</span>
+              <span class="stat-label">Alive</span>
+            </div>
+          </div>
+          <div class="stats-column tank2">
+            <div class="stats-header" style="color: ${t2.color}">${t2.name}</div>
+            <div class="stat-row">
+              <span class="stat-label">Shots</span>
+              <span class="stat-value">${t2.stats.shotsFired}</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Accuracy</span>
+              <span class="stat-value ${accHighlight[1]}">${t2.accuracy}%</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Damage</span>
+              <span class="stat-value ${dmgHighlight[1]}">${t2.stats.damageDealt}</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Kills</span>
+              <span class="stat-value ${killsHighlight[1]}">${t2.stats.kills}</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Deaths</span>
+              <span class="stat-value ${deathsHighlight[1]}">${t2.stats.deaths}</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Power-Ups</span>
+              <span class="stat-value ${puHighlight[1]}">${t2.stats.powerUpsCollected}</span>
+            </div>
+            <div class="stat-row">
+              <span class="stat-label">Alive</span>
+              <span class="stat-value">${formatTime(t2.stats.survivalTime)}</span>
+            </div>
+          </div>
+        `;
       }
     }
 
@@ -870,117 +1368,78 @@
         }
       }
 
-      // Calculate visible cells
-      const tank1Cells = new Set(visibility.tank1?.visibleCells || []);
-      const tank2Cells = new Set(visibility.tank2?.visibleCells || []);
+      // === DYNAMIC VIEW CONE RENDERING (supports N tanks) ===
+      // Build visibility data for all tanks
+      const tankVisibility = tanks.map((tank, index) => ({
+        tank,
+        index,
+        cells: new Set(visibility[tank.id]?.visibleCells || []),
+        colors: getTankColors(tank),
+      }));
 
-      // === SIMPLE STATIC VIEW CONE RENDERING (no animations) ===
-      const tank1 = tanks.find(t => t.id === 'tank1');
-      const tank2 = tanks.find(t => t.id === 'tank2');
+      // Track which cells are visible to multiple tanks (for overlap color)
+      const cellVisCount = new Map();
+      tankVisibility.forEach(({ cells }) => {
+        cells.forEach(cell => {
+          cellVisCount.set(cell, (cellVisCount.get(cell) || 0) + 1);
+        });
+      });
 
-      // Draw Alpha's view cone (simple static fill)
-      if (viewMode === 0 || viewMode === 1) {
-        ctx.fillStyle = 'rgba(78, 204, 163, 0.15)';
-        tank1Cells.forEach(cell => {
+      // Draw view cones for each tank
+      tankVisibility.forEach(({ tank, index, cells, colors }) => {
+        // viewMode: 0 = all, 1+ = only that tank (1-indexed)
+        if (viewMode !== 0 && viewMode !== index + 1) return;
+        if (!tank.alive) return;
+
+        // Draw filled cells
+        cells.forEach(cell => {
           const [x, y] = cell.split(',').map(Number);
           const px = x * CELL_SIZE;
           const py = y * CELL_SIZE;
-          const isBoth = tank2Cells.has(cell) && viewMode === 0;
 
-          if (isBoth) {
-            ctx.fillStyle = 'rgba(138, 85, 247, 0.18)';
+          // Use overlap color if multiple tanks see this cell (and showing all)
+          if (viewMode === 0 && cellVisCount.get(cell) > 1) {
+            ctx.fillStyle = COLORS.bothVision;
           } else {
-            ctx.fillStyle = 'rgba(78, 204, 163, 0.15)';
+            ctx.fillStyle = colors.vision;
           }
           ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
         });
 
-        // Draw simple static border for Alpha (only outer edge)
-        if (tank1 && tank1.alive) {
-          ctx.strokeStyle = 'rgba(78, 204, 163, 0.5)';
-          ctx.lineWidth = 2;
-          tank1Cells.forEach(cell => {
-            const [x, y] = cell.split(',').map(Number);
-            const px = x * CELL_SIZE;
-            const py = y * CELL_SIZE;
-            // Only draw border on cells at the edge of vision
-            if (!tank1Cells.has(`${x+1},${y}`)) {
-              ctx.beginPath();
-              ctx.moveTo(px + CELL_SIZE, py);
-              ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
-              ctx.stroke();
-            }
-            if (!tank1Cells.has(`${x-1},${y}`)) {
-              ctx.beginPath();
-              ctx.moveTo(px, py);
-              ctx.lineTo(px, py + CELL_SIZE);
-              ctx.stroke();
-            }
-            if (!tank1Cells.has(`${x},${y+1}`)) {
-              ctx.beginPath();
-              ctx.moveTo(px, py + CELL_SIZE);
-              ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
-              ctx.stroke();
-            }
-            if (!tank1Cells.has(`${x},${y-1}`)) {
-              ctx.beginPath();
-              ctx.moveTo(px, py);
-              ctx.lineTo(px + CELL_SIZE, py);
-              ctx.stroke();
-            }
-          });
-        }
-      }
+        // Draw border on outer edge
+        ctx.strokeStyle = colors.visionBorder;
+        ctx.lineWidth = 2;
+        cells.forEach(cell => {
+          const [x, y] = cell.split(',').map(Number);
+          const px = x * CELL_SIZE;
+          const py = y * CELL_SIZE;
 
-      // Draw Omega's view cone (simple static fill)
-      if (viewMode === 0 || viewMode === 2) {
-        tank2Cells.forEach(cell => {
-          if (viewMode === 2 || !tank1Cells.has(cell)) {
-            const [x, y] = cell.split(',').map(Number);
-            const px = x * CELL_SIZE;
-            const py = y * CELL_SIZE;
-            ctx.fillStyle = 'rgba(233, 69, 96, 0.15)';
-            ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
+          if (!cells.has(`${x+1},${y}`)) {
+            ctx.beginPath();
+            ctx.moveTo(px + CELL_SIZE, py);
+            ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
+            ctx.stroke();
+          }
+          if (!cells.has(`${x-1},${y}`)) {
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.lineTo(px, py + CELL_SIZE);
+            ctx.stroke();
+          }
+          if (!cells.has(`${x},${y+1}`)) {
+            ctx.beginPath();
+            ctx.moveTo(px, py + CELL_SIZE);
+            ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
+            ctx.stroke();
+          }
+          if (!cells.has(`${x},${y-1}`)) {
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.lineTo(px + CELL_SIZE, py);
+            ctx.stroke();
           }
         });
-
-        // Draw simple static border for Omega (only outer edge)
-        if (tank2 && tank2.alive) {
-          ctx.strokeStyle = 'rgba(233, 69, 96, 0.5)';
-          ctx.lineWidth = 2;
-          tank2Cells.forEach(cell => {
-            const [x, y] = cell.split(',').map(Number);
-            if (viewMode === 2 || !tank1Cells.has(cell)) {
-              const px = x * CELL_SIZE;
-              const py = y * CELL_SIZE;
-              if (!tank2Cells.has(`${x+1},${y}`)) {
-                ctx.beginPath();
-                ctx.moveTo(px + CELL_SIZE, py);
-                ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
-                ctx.stroke();
-              }
-              if (!tank2Cells.has(`${x-1},${y}`)) {
-                ctx.beginPath();
-                ctx.moveTo(px, py);
-                ctx.lineTo(px, py + CELL_SIZE);
-                ctx.stroke();
-              }
-              if (!tank2Cells.has(`${x},${y+1}`)) {
-                ctx.beginPath();
-                ctx.moveTo(px, py + CELL_SIZE);
-                ctx.lineTo(px + CELL_SIZE, py + CELL_SIZE);
-                ctx.stroke();
-              }
-              if (!tank2Cells.has(`${x},${y-1}`)) {
-                ctx.beginPath();
-                ctx.moveTo(px, py);
-                ctx.lineTo(px + CELL_SIZE, py);
-                ctx.stroke();
-              }
-            }
-          });
-        }
-      }
+      });
 
       // === IMPROVED OBSTACLE RENDERING ===
       // Bunker/building style with metallic texture
@@ -1213,11 +1672,12 @@
         const endX = proj.path[proj.path.length - 1].x * CELL_SIZE;
         const endY = proj.path[proj.path.length - 1].y * CELL_SIZE;
 
-        // Determine shooter color
-        const isFromTank1 = proj.tankId === 'tank1';
-        const coreColor = isFromTank1 ? '#7fffd4' : '#ff6b8a';
-        const glowColor = isFromTank1 ? 'rgba(78, 204, 163, 0.6)' : 'rgba(233, 69, 96, 0.6)';
-        const trailColor = isFromTank1 ? 'rgba(78, 204, 163, 0.3)' : 'rgba(233, 69, 96, 0.3)';
+        // Determine shooter color - use dynamic tank colors
+        const shooterTank = tanks.find(t => t.id === proj.tankId);
+        const shooterColors = shooterTank ? getTankColors(shooterTank) : getTankColorsFromHex('#ffffff');
+        const coreColor = shooterColors.light;
+        const glowColor = shooterColors.vision.replace('0.12', '0.6');
+        const trailColor = shooterColors.vision.replace('0.12', '0.3');
 
         // === ENERGY TRAIL (fading segments) ===
         ctx.lineCap = 'round';
@@ -1313,15 +1773,13 @@
       // Draw tanks with AAA detail
       const tankTime = performance.now() * 0.001;
 
-      tanks.forEach(tank => {
+      tanks.forEach((tank, tankIndex) => {
         if (!tank.alive) return;
 
         const tx = tank.x * CELL_SIZE;
         const ty = tank.y * CELL_SIZE;
-        const isTank1 = tank.id === 'tank1';
-        const colors = isTank1
-          ? { body: COLORS.tank1Body, dark: COLORS.tank1Dark, light: COLORS.tank1Light }
-          : { body: COLORS.tank2Body, dark: COLORS.tank2Dark, light: COLORS.tank2Light };
+        const colors = getTankColors(tank);
+        const trackDirection = tankIndex % 2 === 0 ? 1 : -1; // Alternate track direction
 
         ctx.save();
         ctx.translate(tx, ty);
@@ -1350,7 +1808,7 @@
         // Track segments (animated) - move backward relative to tank direction
         ctx.fillStyle = '#2d2d2d';
         for (let i = -18; i < 19; i += 6) {
-          const segX = i + (isTank1 ? trackOffset : -trackOffset);
+          const segX = i + trackOffset * trackDirection;
           ctx.fillRect(segX, -15, 4, 5);
         }
 
@@ -1384,7 +1842,7 @@
 
         ctx.fillStyle = '#2d2d2d';
         for (let i = -18; i < 19; i += 6) {
-          const segX = i + (isTank1 ? trackOffset : -trackOffset);
+          const segX = i + trackOffset * trackDirection;
           ctx.fillRect(segX, 10, 4, 5);
         }
 
@@ -1553,8 +2011,8 @@
         ctx.moveTo(-6, -2);
         ctx.lineTo(-8, -14);
         ctx.stroke();
-        // Antenna tip
-        ctx.fillStyle = isTank1 ? '#4ecca3' : '#e94560';
+        // Antenna tip (tank color)
+        ctx.fillStyle = colors.body;
         ctx.beginPath();
         ctx.arc(-8, -14, 2, 0, Math.PI * 2);
         ctx.fill();
@@ -1566,12 +2024,13 @@
         ctx.lineWidth = 0.5;
         ctx.strokeRect(2, 4, 6, 4);
 
-        // Team emblem on turret
-        ctx.fillStyle = isTank1 ? 'rgba(78, 204, 163, 0.6)' : 'rgba(233, 69, 96, 0.6)';
+        // Tank number emblem on turret
+        const emblemSymbols = ['α', 'Ω', 'Δ', 'Σ', 'Φ', 'Ψ'];
+        ctx.fillStyle = colors.vision.replace('0.12', '0.6');
         ctx.font = 'bold 6px Arial';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(isTank1 ? 'α' : 'Ω', 0, 5);
+        ctx.fillText(emblemSymbols[tankIndex] || (tankIndex + 1).toString(), 0, 5);
 
         ctx.restore();
 

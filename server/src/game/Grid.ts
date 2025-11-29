@@ -270,13 +270,38 @@ export class Grid {
   }
 
   /**
-   * Get spawn positions for two tanks (opposite corners)
+   * Get spawn positions for two tanks (opposite corners) - legacy method
    */
   getSpawnPositions(): [{ x: number; y: number }, { x: number; y: number }] {
     return [
       { x: 2, y: 2 },
       { x: this.width - 3, y: this.height - 3 },
     ];
+  }
+
+  /**
+   * Get spawn positions for N tanks (distributed around edges)
+   */
+  getSpawnPositionsForPlayers(count: number): Array<{ x: number; y: number; angle: number }> {
+    const margin = 3;
+    const positions: Array<{ x: number; y: number; angle: number }> = [];
+
+    // Predefined spawn positions around the map edges
+    // Each position has an angle pointing toward center
+    const spawnPoints = [
+      { x: margin, y: margin, angle: 135 },                           // Top-left, face SE
+      { x: this.width - margin, y: this.height - margin, angle: 315 }, // Bottom-right, face NW
+      { x: this.width - margin, y: margin, angle: 225 },               // Top-right, face SW
+      { x: margin, y: this.height - margin, angle: 45 },               // Bottom-left, face NE
+      { x: Math.floor(this.width / 2), y: margin, angle: 180 },        // Top-center, face S
+      { x: Math.floor(this.width / 2), y: this.height - margin, angle: 0 }, // Bottom-center, face N
+    ];
+
+    for (let i = 0; i < Math.min(count, 6); i++) {
+      positions.push(spawnPoints[i]);
+    }
+
+    return positions;
   }
 
   // --- Power-Ups ---

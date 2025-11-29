@@ -37,6 +37,8 @@ export interface ActiveEffects {
 
 export interface TankState {
   id: string;
+  name: string;                   // Display name (bot name)
+  color: string;                  // Hex color from lobby
   x: number;
   y: number;
   chassisRotation: number;      // 0-360, 0 = North
@@ -52,6 +54,8 @@ export type RotateDirection = 'left' | 'right';
 
 export class Tank {
   public readonly id: string;
+  public name: string;
+  public color: string;
   public x: number;
   public y: number;
   public chassisRotation: number;
@@ -69,8 +73,10 @@ export class Tank {
   private pendingTurretRotate: number | null = null; // Target angle
   private pendingFire: boolean = false;
 
-  constructor(id: string, x: number, y: number, config: Partial<TankConfig> = {}) {
+  constructor(id: string, x: number, y: number, name: string = id, color: string = '#ffffff', config: Partial<TankConfig> = {}) {
     this.id = id;
+    this.name = name;
+    this.color = color;
     this.x = x;
     this.y = y;
     this.chassisRotation = 0;
@@ -296,6 +302,8 @@ export class Tank {
   getState(): TankState {
     return {
       id: this.id,
+      name: this.name,
+      color: this.color,
       x: this.x,
       y: this.y,
       chassisRotation: this.chassisRotation,

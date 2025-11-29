@@ -11,7 +11,7 @@
  */
 
 import { Tank, TankState, FireEvent, MoveDirection, RotateDirection } from './Tank';
-import { Grid, GridState, PowerUp, VisibleEntity } from './Grid';
+import { Grid, GridState, GridConfig, PowerUp, VisibleEntity } from './Grid';
 import { ProjectileState, createProjectile } from './Projectile';
 
 export interface GameConfig {
@@ -36,6 +36,20 @@ export interface Score {
   [tankId: string]: number;
 }
 
+export interface TankStats {
+  shotsFired: number;
+  shotsHit: number;
+  damageDealt: number;
+  kills: number;
+  deaths: number;
+  powerUpsCollected: number;
+  survivalTime: number; // Seconds alive during match
+}
+
+export interface MatchStats {
+  [tankId: string]: TankStats;
+}
+
 export interface GameState {
   tick: number;
   timeRemaining: number;
@@ -48,6 +62,7 @@ export interface GameState {
   projectiles: ProjectileState[];
   score: Score;
   events: GameEvent[];
+  matchStats?: MatchStats; // Only populated when game is finished
 }
 
 export interface GameEvent {
@@ -82,6 +97,7 @@ export class GameEngine {
   private respawnTimers: Map<string, number> = new Map();
   private demoMode: boolean = false;
   private onDemoRestart: (() => void) | null = null;
+  private matchStats: MatchStats = {};
 
   constructor(config: Partial<GameConfig> = {}) {
     this.config = { ...DEFAULT_GAME_CONFIG, ...config };
@@ -92,32 +108,52 @@ export class GameEngine {
   // --- Setup ---
 
   /**
-   * Initialize a new game with two tanks
+   * Tank info for multiplayer setup
+   */
+  static readonly DEFAULT_COLORS = ['#4ecca3', '#e94560', '#ffd93d', '#a855f7', '#00bfff', '#ff6b35'];
+
+  /**
+   * Initialize a new game with two tanks (legacy - for backwards compatibility)
    */
   setup(tank1Id: string = 'tank1', tank2Id: string = 'tank2'): void {
-    // Get spawn positions
-    const [spawn1, spawn2] = this.grid.getSpawnPositions();
+    this.setupMultiplayer([
+      { id: tank1Id, name: 'Alpha', color: GameEngine.DEFAULT_COLORS[0] },
+      { id: tank2Id, name: 'Omega', color: GameEngine.DEFAULT_COLORS[1] },
+    ]);
+  }
 
-    // Generate obstacles avoiding spawn zones
-    this.grid.generateObstacles([spawn1, spawn2]);
+  /**
+   * Initialize a new game with N tanks (2-6 players)
+   */
+  setupMultiplayer(tanks: Array<{ id: string; name: string; color: string }>): void {
+    if (tanks.length < 2 || tanks.length > 6) {
+      throw new Error('Game requires 2-6 players');
+    }
 
-    // Create tanks
-    const tank1 = new Tank(tank1Id, spawn1.x, spawn1.y);
-    tank1.chassisRotation = 135; // Face center
-    const tank2 = new Tank(tank2Id, spawn2.x, spawn2.y);
-    tank2.chassisRotation = 315; // Face center
+    // Get spawn positions for all players
+    const spawnPositions = this.grid.getSpawnPositionsForPlayers(tanks.length);
 
-    this.tanks.set(tank1Id, tank1);
-    this.tanks.set(tank2Id, tank2);
+    // Generate obstacles avoiding all spawn zones
+    const spawnZones = spawnPositions.map(s => ({ x: s.x, y: s.y }));
+    this.grid.generateObstacles(spawnZones);
 
-    // Initialize scores
-    this.score[tank1Id] = 0;
-    this.score[tank2Id] = 0;
+    // Create tanks at their spawn positions
+    for (let i = 0; i < tanks.length; i++) {
+      const tankInfo = tanks[i];
+      const spawn = spawnPositions[i];
+
+      const tank = new Tank(tankInfo.id, spawn.x, spawn.y, tankInfo.name, tankInfo.color);
+      tank.chassisRotation = spawn.angle;
+
+      this.tanks.set(tankInfo.id, tank);
+      this.score[tankInfo.id] = 0;
+      this.matchStats[tankInfo.id] = this.createEmptyStats();
+    }
 
     this.events.push({
       type: 'spawn',
       tick: this.tick,
-      data: { tanks: [tank1Id, tank2Id] },
+      data: { tanks: tanks.map(t => t.id) },
     });
   }
 
@@ -171,6 +207,20 @@ export class GameEngine {
     return this.config.winScore;
   }
 
+  private gridConfig: Partial<GridConfig> = {};
+
+  /**
+   * Set grid configuration for next reset/setup
+   * Call this before reset() or setupMultiplayer()
+   */
+  setGridConfig(config: Partial<GridConfig>): void {
+    this.gridConfig = config;
+  }
+
+  getGridConfig(): Partial<GridConfig> {
+    return this.gridConfig;
+  }
+
   reset(): void {
     this.stop();
     this.tanks.clear();
@@ -182,7 +232,20 @@ export class GameEngine {
     this.status = 'waiting';
     this.winner = null;
     this.respawnTimers.clear();
-    this.grid = new Grid();
+    this.grid = new Grid(this.gridConfig);
+    this.matchStats = {};
+  }
+
+  private createEmptyStats(): TankStats {
+    return {
+      shotsFired: 0,
+      shotsHit: 0,
+      damageDealt: 0,
+      kills: 0,
+      deaths: 0,
+      powerUpsCollected: 0,
+      survivalTime: 0,
+    };
   }
 
   // --- Tank Commands (API Interface) ---
@@ -261,6 +324,13 @@ export class GameEngine {
     // Process respawn timers
     this.processRespawns(deltaTime);
 
+    // Track survival time for alive tanks
+    for (const tank of this.tanks.values()) {
+      if (tank.alive && this.matchStats[tank.id]) {
+        this.matchStats[tank.id].survivalTime += deltaTime;
+      }
+    }
+
     // Run demo bot AI if in demo mode
     this.processDemoBots();
 
@@ -293,6 +363,10 @@ export class GameEngine {
 
     // Process fire events
     for (const fireEvent of fireEvents) {
+      // Track shot fired
+      if (this.matchStats[fireEvent.tankId]) {
+        this.matchStats[fireEvent.tankId].shotsFired++;
+      }
       this.processFireEvent(fireEvent);
     }
 
@@ -353,7 +427,10 @@ export class GameEngine {
         const damageResult = hitTank.takeDamage(this.config.projectileDamage);
 
         if (damageResult.shieldBlocked) {
-          // Shield blocked the hit!
+          // Shield blocked the hit - still counts as a hit for accuracy
+          if (this.matchStats[event.tankId]) {
+            this.matchStats[event.tankId].shotsHit++;
+          }
           this.events.push({
             type: 'hit',
             tick: this.tick,
@@ -366,6 +443,11 @@ export class GameEngine {
             },
           });
         } else if (damageResult.damaged) {
+          // Track hit and damage
+          if (this.matchStats[event.tankId]) {
+            this.matchStats[event.tankId].shotsHit++;
+            this.matchStats[event.tankId].damageDealt += this.config.projectileDamage;
+          }
           this.events.push({
             type: 'hit',
             tick: this.tick,
@@ -381,6 +463,13 @@ export class GameEngine {
           // Check for kill
           if (!hitTank.alive) {
             this.score[event.tankId]++;
+            // Track kill and death
+            if (this.matchStats[event.tankId]) {
+              this.matchStats[event.tankId].kills++;
+            }
+            if (this.matchStats[result.hitTankId]) {
+              this.matchStats[result.hitTankId].deaths++;
+            }
             this.events.push({
               type: 'kill',
               tick: this.tick,
@@ -413,14 +502,17 @@ export class GameEngine {
     const tank = this.tanks.get(tankId);
     if (!tank) return;
 
-    const [spawn1, spawn2] = this.grid.getSpawnPositions();
-    const spawnPos = tankId === 'tank1' ? spawn1 : spawn2;
+    // Find the tank's index to get its original spawn position
+    const tankIds = Array.from(this.tanks.keys());
+    const tankIndex = tankIds.indexOf(tankId);
+    const spawnPositions = this.grid.getSpawnPositionsForPlayers(tankIds.length);
+    const spawnPos = spawnPositions[tankIndex] || spawnPositions[0];
 
     tank.x = spawnPos.x;
     tank.y = spawnPos.y;
     tank.hp = 100;
     tank.alive = true;
-    tank.chassisRotation = tankId === 'tank1' ? 135 : 315;
+    tank.chassisRotation = spawnPos.angle;
     tank.turretRotation = 0;
 
     this.events.push({
@@ -460,6 +552,11 @@ export class GameEngine {
           }
         }
         break;
+    }
+
+    // Track power-up collection
+    if (this.matchStats[tank.id]) {
+      this.matchStats[tank.id].powerUpsCollected++;
     }
 
     this.events.push({
@@ -513,7 +610,7 @@ export class GameEngine {
   }
 
   getState(): GameState {
-    return {
+    const state: GameState = {
       tick: this.tick,
       timeRemaining: Math.max(0, this.timeRemaining),
       scoreLimit: this.config.winScore,
@@ -526,6 +623,13 @@ export class GameEngine {
       score: { ...this.score },
       events: [...this.events],
     };
+
+    // Include match stats when game is finished
+    if (this.status === 'finished') {
+      state.matchStats = { ...this.matchStats };
+    }
+
+    return state;
   }
 
   getSpectatorState(): SpectatorState {
@@ -599,26 +703,37 @@ export class GameEngine {
 
   /**
    * Run demo bot AI for a tank
-   * Simple behavior: move toward enemy, rotate turret to aim, fire when in sight
+   * Simple behavior: move toward closest enemy, rotate turret to aim, fire when in sight
    */
   private runDemoBotTick(tankId: string): void {
     const tank = this.tanks.get(tankId);
     if (!tank || !tank.alive) return;
 
-    // Find enemy tank
-    const enemyId = tankId === 'tank1' ? 'tank2' : 'tank1';
-    const enemy = this.tanks.get(enemyId);
+    // Find closest alive enemy tank
+    let enemy: Tank | null = null;
+    let minDist = Infinity;
+    for (const otherTank of this.tanks.values()) {
+      if (otherTank.id !== tankId && otherTank.alive) {
+        const dx = otherTank.x - tank.x;
+        const dy = otherTank.y - tank.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < minDist) {
+          minDist = dist;
+          enemy = otherTank;
+        }
+      }
+    }
     if (!enemy) return;
 
     // Calculate angle to enemy
     const dx = enemy.x - tank.x;
     const dy = enemy.y - tank.y;
     const angleToEnemy = (Math.atan2(dy, dx) * 180 / Math.PI + 90 + 360) % 360;
-    const distance = Math.sqrt(dx * dx + dy * dy);
+    const distance = minDist;
 
     // Scan to see if enemy is visible
     const scanResult = this.tankScan(tankId);
-    const canSeeEnemy = scanResult?.visible.some(v => v.type === 'tank' && v.data?.id === enemyId) || false;
+    const canSeeEnemy = scanResult?.visible.some(v => v.type === 'tank' && v.data?.id === enemy.id) || false;
 
     // Random decision making (every few ticks to avoid jitter)
     const shouldAct = this.tick % 3 === 0;

@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """
-Simple Tank Battle Bot - Improved with Stuck Detection
+Simple Tank Battle Bot - Auto-Registration
 
 This bot demonstrates how to control a tank via the REST API.
 Features:
+- AUTO-REGISTRATION: No API key needed, bot registers itself!
 - Stuck detection (turns around if not moving)
 - Wall avoidance (stays away from grid edges)
 - Smooth chassis rotation towards targets
 
 Usage:
-    python simple_bot.py <api_key> [server_url]
+    python simple_bot.py --name "MyBot" [--server http://localhost:3001]
+
+The bot will:
+1. Register itself with the server
+2. Appear in the lobby for slot assignment
+3. Wait for game to start
+4. Fight automatically!
 """
 
 import requests
@@ -17,6 +24,8 @@ import time
 import math
 import sys
 import random
+import argparse
+import threading
 from typing import Optional, Dict, Any, List
 from collections import deque
 
@@ -24,12 +33,14 @@ GRID_SIZE = 30  # 30x30 grid
 
 
 class TankBot:
-    """Tank bot with stuck detection and wall avoidance."""
+    """Tank bot with auto-registration and stuck detection."""
 
-    def __init__(self, api_key: str, server_url: str = "http://localhost:3001"):
-        self.api_key = api_key
+    def __init__(self, name: str, server_url: str = "http://localhost:3001"):
+        self.name = name
         self.server_url = server_url.rstrip('/')
-        self.headers = {"X-API-Key": api_key}
+        self.api_key = None
+        self.bot_id = None
+        self.headers = {}
 
         # Position history for stuck detection
         self.position_history: deque = deque(maxlen=10)
@@ -37,6 +48,85 @@ class TankBot:
 
         # Current target for patrol
         self.patrol_target: Optional[Dict] = None
+
+        # Heartbeat thread
+        self._heartbeat_running = False
+        self._heartbeat_thread = None
+
+    def register(self) -> bool:
+        """Register bot with server and get API key."""
+        try:
+            resp = requests.post(
+                f"{self.server_url}/bot/register",
+                json={"name": self.name},
+                timeout=5
+            )
+            data = resp.json()
+            if data.get("success"):
+                self.api_key = data["apiKey"]
+                self.bot_id = data["botId"]
+                self.headers = {"X-API-Key": self.api_key}
+                print(f"✓ Registered as '{self.name}' (ID: {self.bot_id[:8]}...)")
+                if data.get("reconnected"):
+                    print("  (Reconnected to existing session)")
+                return True
+            else:
+                print(f"✗ Registration failed: {data.get('error')}")
+                return False
+        except Exception as e:
+            print(f"✗ Registration error: {e}")
+            return False
+
+    def start_heartbeat(self):
+        """Start background heartbeat to stay online."""
+        self._heartbeat_running = True
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._heartbeat_thread.start()
+
+    def stop_heartbeat(self):
+        """Stop heartbeat thread."""
+        self._heartbeat_running = False
+
+    def _heartbeat_loop(self):
+        """Send heartbeat every 3 seconds."""
+        while self._heartbeat_running:
+            try:
+                resp = requests.post(
+                    f"{self.server_url}/bot/heartbeat",
+                    headers=self.headers,
+                    timeout=2
+                )
+                data = resp.json()
+                # Could check data["gameStatus"] here
+            except:
+                pass
+            time.sleep(3)
+
+    def wait_for_game(self) -> bool:
+        """Wait until assigned to a slot and game starts."""
+        print("\n⏳ Waiting for game assignment in lobby...")
+        print("   (Open the game UI and assign this bot to a slot)")
+
+        while True:
+            try:
+                resp = requests.post(
+                    f"{self.server_url}/bot/heartbeat",
+                    headers=self.headers,
+                    timeout=2
+                )
+                data = resp.json()
+
+                if data.get("assignedSlot") is not None:
+                    print(f"✓ Assigned to Slot {data['assignedSlot'] + 1}")
+
+                if data.get("gameStatus") == "running":
+                    print("✓ Game started! Entering battle mode...")
+                    return True
+
+            except Exception as e:
+                print(f"Connection error: {e}")
+
+            time.sleep(1)
 
     def _post(self, endpoint: str, data: Dict = None) -> Dict[str, Any]:
         try:
@@ -191,31 +281,17 @@ def find_closest_entity(position: Dict, entities: List[Dict], entity_type: str) 
     return closest
 
 
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-
-    api_key = sys.argv[1]
-    server_url = sys.argv[2] if len(sys.argv) > 2 else "http://localhost:3001"
-
-    print(f"Tank Bot starting...")
-    print(f"Server: {server_url}")
-    print(f"API Key: {api_key[:8]}...")
-
-    bot = TankBot(api_key, server_url)
-
+def run_battle_loop(bot):
+    """Main battle loop - runs when game is active."""
     last_fire_time = 0
     fire_cooldown = 0.4
-
-    print("\nBattle mode! Press Ctrl+C to stop.\n")
 
     while True:
         try:
             # 1. SCAN
             scan_result = bot.scan()
             if not scan_result:
-                print("Tank dead - waiting...")
+                print("Tank dead - waiting for respawn...")
                 time.sleep(1)
                 continue
 
@@ -224,7 +300,14 @@ def main():
 
             # Get chassis angle from status
             status = bot.get_status()
-            chassis_angle = status.get("chassisRotation", 0) if status else 0
+            if not status:
+                time.sleep(0.5)
+                continue
+
+            chassis_angle = status.get("chassisRotation", 0)
+
+            # Check if game ended
+            # (heartbeat will show gameStatus != "running")
 
             # 2. CHECK IF STUCK
             if bot.is_stuck(my_pos):
@@ -235,7 +318,7 @@ def main():
                     time.sleep(0.1)
                     bot.rotate_chassis(random.choice(["left", "right"]))
                     time.sleep(0.1)
-                    bot.patrol_target = None  # Pick new target
+                    bot.patrol_target = None
                     bot.stuck_counter = 0
                     continue
             else:
@@ -259,18 +342,15 @@ def main():
 
                 # Move towards/away based on distance
                 if enemy["distance"] > 6:
-                    # Rotate chassis towards enemy and advance
                     if bot.rotate_towards(chassis_angle, target_angle):
                         bot.move("forward")
                 elif enemy["distance"] < 3:
                     bot.move("backward")
                 else:
-                    # Good distance - circle strafe
                     bot.rotate_chassis(random.choice(["left", "right"]))
                     bot.move("forward")
 
             elif powerup:
-                # Go for power-up
                 target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], powerup["x"], powerup["y"])
                 bot.aim_turret(target_angle)
 
@@ -281,33 +361,29 @@ def main():
 
             else:
                 # PATROL MODE
-                # Check wall avoidance first
                 safe_turn = bot.get_safe_direction(my_pos["x"], my_pos["y"], chassis_angle)
                 if safe_turn:
                     print(f"Wall ahead! Turning {safe_turn}")
                     bot.rotate_chassis(safe_turn)
                     bot.move("forward")
                 else:
-                    # Pick or follow patrol target
                     if not bot.patrol_target:
                         bot.patrol_target = bot.pick_patrol_target(my_pos["x"], my_pos["y"])
                         print(f"New patrol target: ({bot.patrol_target['x']:.0f}, {bot.patrol_target['y']:.0f})")
 
-                    # Check if reached target
                     dist_to_target = math.sqrt(
                         (bot.patrol_target["x"] - my_pos["x"])**2 +
                         (bot.patrol_target["y"] - my_pos["y"])**2
                     )
 
                     if dist_to_target < 3:
-                        bot.patrol_target = None  # Pick new target
+                        bot.patrol_target = None
                     else:
-                        # Move towards patrol target
                         target_angle = bot.calculate_angle(
                             my_pos["x"], my_pos["y"],
                             bot.patrol_target["x"], bot.patrol_target["y"]
                         )
-                        bot.aim_turret(target_angle)  # Scan ahead
+                        bot.aim_turret(target_angle)
 
                         if bot.rotate_towards(chassis_angle, target_angle):
                             bot.move("forward")
@@ -320,6 +396,45 @@ def main():
         except Exception as e:
             print(f"Error: {e}")
             time.sleep(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Tank Battle Bot with Auto-Registration")
+    parser.add_argument("--name", "-n", required=True, help="Bot name (shown in lobby)")
+    parser.add_argument("--server", "-s", default="http://localhost:3001", help="Server URL")
+    args = parser.parse_args()
+
+    print(f"""
+╔════════════════════════════════════════════╗
+║         TANK BATTLE BOT                    ║
+╠════════════════════════════════════════════╣
+║  Name:   {args.name:<30} ║
+║  Server: {args.server:<30} ║
+╚════════════════════════════════════════════╝
+    """)
+
+    bot = TankBot(args.name, args.server)
+
+    # Step 1: Register with server
+    if not bot.register():
+        print("Failed to register. Exiting.")
+        sys.exit(1)
+
+    # Step 2: Start heartbeat
+    bot.start_heartbeat()
+
+    # Step 3: Wait for game assignment and start
+    try:
+        bot.wait_for_game()
+
+        # Step 4: Run battle loop
+        print("\n🎮 BATTLE MODE! Press Ctrl+C to stop.\n")
+        run_battle_loop(bot)
+
+    except KeyboardInterrupt:
+        print("\n\nBot shutting down. GG!")
+    finally:
+        bot.stop_heartbeat()
 
 
 if __name__ == "__main__":
